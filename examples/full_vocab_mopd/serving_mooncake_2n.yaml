@@ -1,0 +1,45 @@
+# Two-node 16-GPU recipe: 8 learner GPUs + 4 student rollout + 4 multi-teacher GPUs.
+# The launcher fills teacher model paths from TEACHER_A_HF and TEACHER_B_HF.
+sglang:
+  - name: student
+    update_weights: true
+    server_groups:
+      - worker_type: regular
+        num_gpus: 4
+        num_gpus_per_engine: 1
+  - name: teacher_a
+    update_weights: false
+    server_groups:
+      - worker_type: regular
+        num_gpus: 2
+        num_gpus_per_engine: 2
+        overrides:
+          model_path: ${TEACHER_A_HF}
+  - name: teacher_b
+    update_weights: false
+    server_groups:
+      - worker_type: regular
+        num_gpus: 2
+        num_gpus_per_engine: 2
+        overrides:
+          model_path: ${TEACHER_B_HF}
+
+distillation:
+  metadata_key: teacher
+  transport: mooncake
+  schedule: pipeline
+  parallelism: auto
+  temperature: 1.0
+  token_chunk_size: 256
+  concurrency: 16
+  kernel: triton
+  hidden_prefetch: true
+  head:
+    prefetch: true
+    max_teachers_per_microbatch: 1
+    host_cache_bytes: 0
+  teachers:
+    math:
+      model: teacher_a
+    code:
+      model: teacher_b

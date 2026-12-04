@@ -1,0 +1,21 @@
+FullOPD
+Copyright 2026 Infix AI
+
+The copyright notice above applies to FullOPD's original additions and
+modifications, distributed under the Apache License, Version 2.0.
+
+Upstream attribution
+
+This distribution includes patches to the following Apache-2.0 projects.
+Their original code and applicable copyright notices remain attributed to
+their respective copyright holders.
+
+Slime
+https://github.com/THUDM/slime
+Copyright 2025 Zhipu AI
+
+SGLang
+https://github.com/sgl-project/sglang
+
+These attributions do not imply endorsement of FullOPD by either upstream
+project. See LICENSE for the license terms.

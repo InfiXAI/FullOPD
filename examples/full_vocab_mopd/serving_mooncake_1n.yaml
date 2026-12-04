@@ -1,0 +1,42 @@
+# 4 learner GPUs + 2 student rollout GPUs + 1 GPU per teacher.
+sglang:
+  - name: student
+    update_weights: true
+    server_groups:
+      - worker_type: regular
+        num_gpus: 2
+        num_gpus_per_engine: 1
+  - name: teacher_a
+    update_weights: false
+    server_groups:
+      - worker_type: regular
+        num_gpus: 1
+        num_gpus_per_engine: 1
+        overrides:
+          model_path: ${TEACHER_A_HF}
+  - name: teacher_b
+    update_weights: false
+    server_groups:
+      - worker_type: regular
+        num_gpus: 1
+        num_gpus_per_engine: 1
+        overrides:
+          model_path: ${TEACHER_B_HF}
+
+distillation:
+  metadata_key: teacher
+  transport: mooncake
+  schedule: pipeline
+  parallelism: auto
+  temperature: 1.0
+  token_chunk_size: 128
+  concurrency: 8
+  kernel: triton
+  hidden_prefetch: true
+  head:
+    prefetch: true
+    max_teachers_per_microbatch: 1
+    host_cache_bytes: 0
+  teachers:
+    math: {model: teacher_a}
+    code: {model: teacher_b}

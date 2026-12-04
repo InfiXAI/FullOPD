@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use FullOPD, please cite this repository."
+type: software
+title: "FullOPD: Production-Scale Full-Vocabulary Multi-Teacher On-Policy Distillation"
+authors:
+  - given-names: "Ouxiang"
+    family-names: "Zhou"
+  - given-names: "Congkai"
+    family-names: "Xie"
+  - given-names: "Yuzhe"
+    family-names: "Li"
+  - given-names: "Jianmin"
+    family-names: "Wu"
+  - given-names: "Youhui"
+    family-names: "Bai"
+  - given-names: "Cheng"
+    family-names: "Li"
+repository-code: "https://github.com/InfiXAI/FullOPD"
+url: "https://github.com/InfiXAI/FullOPD"
+license: Apache-2.0

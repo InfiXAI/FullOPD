@@ -1,0 +1,1322 @@
+diff --git a/python/sglang/srt/distributed/device_communicators/mooncake_state_store.py b/python/sglang/srt/distributed/device_communicators/mooncake_state_store.py
+new file mode 100644
+index 0000000000..af3723d3e7
+--- /dev/null
++++ b/python/sglang/srt/distributed/device_communicators/mooncake_state_store.py
+@@ -0,0 +1,153 @@
++from __future__ import annotations
++
++import os
++import socket
++import threading
++import uuid
++from typing import Any
++
++import torch
++
++# put_from/get_into use explicitly registered tensors, not a staging allocator.
++# A heap-backed staging buffer can mark allocator metadata DONTFORK and crash
++# forked checkpoint writers when they free adjacent allocations.
++_LOCAL_BUFFER_SIZE = 0
++_KEY_PREFIX = "sglang-hidden-states"
++
++
++class MooncakeStateStore:
++    """Publish immutable tensors through Mooncake Store using JSON-safe refs."""
++
++    def __init__(
++        self, store: Any | None = None, *, replicate_config: Any | None = None
++    ) -> None:
++        local_hostname = os.environ.get("MOONCAKE_LOCAL_HOSTNAME")
++        if not local_hostname:
++            local_hostname = socket.gethostbyname(socket.gethostname())
++        metadata_server = os.environ.get("MOONCAKE_TE_META_DATA_SERVER")
++        master_server = os.environ.get("MOONCAKE_MASTER")
++        if not metadata_server or not master_server:
++            raise RuntimeError(
++                "Mooncake hidden-state transport requires MOONCAKE_TE_META_DATA_SERVER and MOONCAKE_MASTER"
++            )
++        os.environ.setdefault("MC_TCP_BIND_ADDRESS", local_hostname)
++        if store is None:
++            from mooncake.store import MooncakeDistributedStore
++
++            store = MooncakeDistributedStore()
++        if replicate_config is None:
++            from mooncake.store import ReplicateConfig
++
++            replicate_config = ReplicateConfig()
++        if not hasattr(replicate_config, "with_hard_pin"):
++            raise RuntimeError(
++                "Mooncake hidden-state transport requires ReplicateConfig.with_hard_pin"
++            )
++        replicate_config.with_hard_pin = True
++        self._replicate_config = replicate_config
++        self._store = store
++        ret = self._store.setup(
++            local_hostname,
++            metadata_server,
++            0,
++            _LOCAL_BUFFER_SIZE,
++            os.environ.get("MOONCAKE_PROTOCOL", "rdma"),
++            os.environ.get("MOONCAKE_DEVICE", ""),
++            master_server,
++        )
++        if ret not in (None, 0):
++            raise RuntimeError(f"Mooncake Store setup failed with code {ret}")
++
++    def publish(self, tensor: torch.Tensor) -> dict[str, Any]:
++        if tensor.layout != torch.strided or not tensor.is_contiguous():
++            raise ValueError(
++                "Mooncake state transport requires a contiguous strided tensor"
++            )
++        nbytes = tensor.numel() * tensor.element_size()
++        if nbytes == 0:
++            raise ValueError("Cannot publish an empty tensor through Mooncake")
++        key = f"{_KEY_PREFIX}/{uuid.uuid4().hex}"
++        self._synchronize(tensor)
++        self._register(tensor, nbytes)
++        try:
++            ret = self._store.put_from(
++                key, tensor.data_ptr(), nbytes, self._replicate_config
++            )
++            self._synchronize(tensor)
++        finally:
++            self._unregister(tensor)
++        if ret != 0:
++            raise RuntimeError(
++                f"Mooncake put_from failed with code {ret} for key {key!r}"
++            )
++        return {
++            "key": key,
++            "shape": list(tensor.shape),
++            "dtype": str(tensor.dtype).removeprefix("torch."),
++            "nbytes": nbytes,
++            "hard_pinned": True,
++        }
++
++    def consume(
++        self, ref: dict[str, Any], *, device: str | torch.device
++    ) -> torch.Tensor:
++        shape = tuple(int(dim) for dim in ref["shape"])
++        dtype = getattr(torch, str(ref["dtype"]), None)
++        if not isinstance(dtype, torch.dtype):
++            raise ValueError(f"Unsupported Mooncake tensor dtype: {ref['dtype']!r}")
++        tensor = torch.empty(shape, dtype=dtype, device=device)
++        nbytes = int(ref["nbytes"])
++        if tensor.numel() * tensor.element_size() != nbytes:
++            raise ValueError(
++                "Mooncake reference byte size does not match its shape and dtype"
++            )
++        self._synchronize(tensor)
++        self._register(tensor, nbytes)
++        try:
++            bytes_read = self._store.get_into(
++                str(ref["key"]), tensor.data_ptr(), nbytes
++            )
++            self._synchronize(tensor)
++        finally:
++            self._unregister(tensor)
++        if bytes_read != nbytes:
++            raise RuntimeError(
++                f"Mooncake get_into returned {bytes_read} bytes for {ref['key']!r}; expected {nbytes}"
++            )
++        return tensor
++
++    def release(self, ref: dict[str, Any]) -> None:
++        ret = self._store.remove(str(ref["key"]), True)
++        if ret not in (None, 0):
++            raise RuntimeError(
++                f"Mooncake remove failed with code {ret} for key {ref['key']!r}"
++            )
++
++    def _register(self, tensor: torch.Tensor, nbytes: int) -> None:
++        ret = self._store.register_buffer(tensor.data_ptr(), nbytes)
++        if ret not in (None, 0):
++            raise RuntimeError(f"Mooncake register_buffer failed with code {ret}")
++
++    def _unregister(self, tensor: torch.Tensor) -> None:
++        ret = self._store.unregister_buffer(tensor.data_ptr())
++        if ret not in (None, 0):
++            raise RuntimeError(f"Mooncake unregister_buffer failed with code {ret}")
++
++    @staticmethod
++    def _synchronize(tensor: torch.Tensor) -> None:
++        if tensor.is_cuda:
++            torch.cuda.synchronize(tensor.device)
++
++
++_PROCESS_STORE: MooncakeStateStore | None = None
++_PROCESS_STORE_LOCK = threading.Lock()
++
++
++def get_mooncake_state_store() -> MooncakeStateStore:
++    """Return one lazily initialized Mooncake client per process."""
++    global _PROCESS_STORE
++    if _PROCESS_STORE is None:
++        with _PROCESS_STORE_LOCK:
++            if _PROCESS_STORE is None:
++                _PROCESS_STORE = MooncakeStateStore()
++    return _PROCESS_STORE
+diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
+index 67106508bc..6e86e455a6 100644
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -2486,16 +2486,29 @@ def _freeze_gc_after_server_warmup(server_args: ServerArgs):
+     freeze_headers = {}
+     if freeze_key:
+         freeze_headers["Authorization"] = f"Bearer {freeze_key}"
+-    try:
+-        res = requests.post(
+-            server_args.url() + "/freeze_gc",
+-            headers=freeze_headers,
+-            timeout=10,
+-            verify=ssl_verify_of(server_args),
+-        )
+-        res.raise_for_status()
+-    except requests.exceptions.RequestException:
+-        logger.warning("post-warmup freeze_gc failed", exc_info=True)
++    # With skip_server_warmup, this thread can reach the endpoint before
++    # Uvicorn starts listening. Retry only connection failures within the
++    # existing ten-second budget; HTTP errors must remain visible.
++    deadline = time.monotonic() + 10
++    while True:
++        try:
++            res = requests.post(
++                server_args.url() + "/freeze_gc",
++                headers=freeze_headers,
++                timeout=max(0.1, deadline - time.monotonic()),
++                verify=ssl_verify_of(server_args),
++            )
++            res.raise_for_status()
++            return
++        except requests.exceptions.ConnectionError:
++            remaining = deadline - time.monotonic()
++            if remaining <= 0:
++                logger.warning("post-warmup freeze_gc failed", exc_info=True)
++                return
++            time.sleep(min(0.1, remaining))
++        except requests.exceptions.RequestException:
++            logger.warning("post-warmup freeze_gc failed", exc_info=True)
++            return
+ 
+ 
+ def _wait_and_warmup(
+diff --git a/python/sglang/srt/layers/logits_processor.py b/python/sglang/srt/layers/logits_processor.py
+index 165480fac7..9c3f1444eb 100644
+--- a/python/sglang/srt/layers/logits_processor.py
++++ b/python/sglang/srt/layers/logits_processor.py
+@@ -298,6 +298,7 @@ class LogitsProcessorOutput:
+ class LogitsMetadata:
+     forward_mode: ForwardMode
+     capture_hidden_mode: CaptureHiddenMode = CaptureHiddenMode.NULL
++    return_hidden_states_before_norm: bool = False
+     next_token_logits_buffer: Optional[torch.Tensor] = None
+ 
+     extend_return_logprob: bool = False
+@@ -382,6 +383,9 @@ class LogitsMetadata:
+         return cls(
+             forward_mode=forward_mode,
+             capture_hidden_mode=forward_batch.capture_hidden_mode,
++            return_hidden_states_before_norm=(
++                forward_batch.return_hidden_states_before_norm
++            ),
+             next_token_logits_buffer=forward_batch.next_token_logits_buffer,
+             extend_return_logprob=extend_return_logprob,
+             extend_return_top_logprob=extend_return_top_logprob,
+@@ -854,9 +858,12 @@ class LogitsProcessor(nn.Module):
+             else:
+                 assert False, "Should never reach"
+ 
+-        if hidden_states_to_store_before_norm is not None:
+-            # NOTE: when hidden_states_before_norm is provided, we always
+-            # prefer to return it.
++        if (
++            hidden_states_to_store_before_norm is not None
++            and logits_metadata.return_hidden_states_before_norm
++            and aux_hidden_states is None
++        ):
++            # MOPD consumes normalized states; speculative pre-norm capture is explicit.
+             hidden_states_to_store = hidden_states_to_store_before_norm
+ 
+         return hidden_states_to_store
+diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
+index 293b02592f..939192a9f5 100644
+--- a/python/sglang/srt/managers/io_struct.py
++++ b/python/sglang/srt/managers/io_struct.py
+@@ -259,6 +259,15 @@ class GenerateReqInput:
+     return_hidden_states: Union[
+         List[ReturnHiddenStatesMode], ReturnHiddenStatesMode
+     ] = False
++    # Serialization format for hidden states. "list" preserves the public API;
++    # "base64" avoids materializing one Python object per hidden-state element;
++    # "mooncake" stores one tensor in Mooncake and returns only a compact ref.
++    # Non-list formats are emitted only after the request finishes.
++    hidden_states_format: str = "list"
++    # Absolute prompt position at which returned hidden states start. This is
++    # useful for response-only distillation, where prompt hidden states are not
++    # consumed by the trainer.
++    hidden_states_start_len: int = 0
+     # Whether to return captured routed experts
+     return_routed_experts: bool = False
+     # Absolute start position for returned routings; response covers
+@@ -977,6 +986,8 @@ class GenerateReqInput:
+                 if isinstance(self.return_hidden_states, list)
+                 else self.return_hidden_states
+             ),
++            hidden_states_format=self.hidden_states_format,
++            hidden_states_start_len=self.hidden_states_start_len,
+             return_routed_experts=self.return_routed_experts,
+             routed_experts_start_len=self.routed_experts_start_len,
+             return_indexer_topk=self.return_indexer_topk,
+@@ -1070,6 +1081,8 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
+ 
+     # Whether to return hidden states
+     return_hidden_states: ReturnHiddenStatesMode = False
++    hidden_states_format: str = "list"
++    hidden_states_start_len: int = 0
+ 
+     # Whether to return captured routed experts
+     return_routed_experts: bool = False
+@@ -1487,7 +1500,7 @@ TokenIdsLogprobValues = Optional[List[Optional[List[Optional[List[float]]]]]]
+ TokenIdsLogprobIndices = Optional[List[Optional[List[Optional[List[int]]]]]]
+ TopPTokenIds = Optional[List[Optional[List[Optional[List[int]]]]]]
+ HiddenStateChunk = List[Optional[Union[float, List[float]]]]
+-OutputHiddenStates = Optional[List[Optional[List[HiddenStateChunk]]]]
++OutputHiddenStates = Optional[List[Union[List[Union[float, HiddenStateChunk]], Dict[str, Any], None]]]
+ CachedTokensDetails = Dict[str, Union[int, str]]
+ # Serialized form of BaseFinishReason.to_json() — all values are primitives.
+ FinishReasonDict = Dict[str, Optional[Union[str, int, List[int]]]]
+diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
+index 38fb7ab06c..fcf6b449a6 100755
+--- a/python/sglang/srt/managers/schedule_batch.py
++++ b/python/sglang/srt/managers/schedule_batch.py
+@@ -1024,6 +1024,8 @@ class Req(ReqDllmMixin):
+         custom_logit_processor: Optional[str] = None,
+         require_reasoning: bool = False,
+         return_hidden_states: ReturnHiddenStatesMode = False,
++        hidden_states_format: str = "list",
++        hidden_states_start_len: int = 0,
+         return_routed_experts: bool = False,
+         routed_experts_start_len: int = 0,
+         return_indexer_topk: bool = False,
+@@ -1116,6 +1118,8 @@ class Req(ReqDllmMixin):
+         self.sampling_params = sampling_params
+         self.custom_logit_processor = custom_logit_processor
+         self.return_hidden_states = return_hidden_states
++        self.hidden_states_format = hidden_states_format
++        self.hidden_states_start_len = hidden_states_start_len
+         self.return_hidden_states_mode = get_return_hidden_states_mode(
+             return_hidden_states
+         )
+@@ -1279,7 +1283,7 @@ class Req(ReqDllmMixin):
+         self.sampling_mask_rows: Optional[SamplingMaskRows] = (
+             SamplingMaskRows() if return_sampling_mask else None
+         )
+-        self.hidden_states: List[List[float]] = []
++        self.hidden_states: List[Union[list, torch.Tensor]] = []
+         self.hidden_states_tensor = None  # Note: use tensor instead of list to transfer hidden_states when PD + MTP
+         self.output_topk_p = None
+         self.output_topk_index = None
+@@ -1714,6 +1718,8 @@ class Req(ReqDllmMixin):
+             max_prefix_len = min(max_prefix_len, self.dllm_block_offset)
+         if self.return_logprob and self.logprob_start_len >= 0:
+             max_prefix_len = min(max_prefix_len, self.logprob_start_len)
++        if self.return_hidden_states is True:
++            max_prefix_len = min(max_prefix_len, self.hidden_states_start_len)
+         return max(max_prefix_len, 0)
+ 
+     # Based on https://github.com/vllm-project/vllm/blob/7a64d24aad69e4d2548aa0bf528d9fe63428ab01/vllm/transformers_utils/detokenizer.py#L194-L313
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index 67abdfb73b..0834a0e7a1 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -798,6 +798,7 @@ class Scheduler(
+             and get_parallel().attn_tp_rank == 0
+             and get_parallel().attn_cp_rank == 0
+         )
++        self.is_output_rank = is_rank_zero
+         self.ipc_channels = SchedulerIpcChannels.create(
+             port_args=port_args,
+             is_rank_zero=is_rank_zero,
+@@ -2807,6 +2808,8 @@ class Scheduler(
+                 custom_logit_processor=recv_req.custom_logit_processor,
+                 require_reasoning=recv_req.require_reasoning,
+                 return_hidden_states=recv_req.return_hidden_states,
++                hidden_states_format=recv_req.hidden_states_format,
++                hidden_states_start_len=recv_req.hidden_states_start_len,
+                 return_routed_experts=recv_req.return_routed_experts,
+                 routed_experts_start_len=recv_req.routed_experts_start_len,
+                 return_indexer_topk=recv_req.return_indexer_topk,
+@@ -4455,6 +4458,7 @@ class Scheduler(
+                                 batch.out_cache_loc,
+                             )
+                         # FIXME(lsyin): maybe move this to forward_batch_generation
++                        self._prepare_hidden_state_copy(batch, batch_result)
+                         batch_result.copy_done = self.device_module.Event()
+                         if batch_result.delay_sample_func is None:
+                             self._relay_forward_payload(
+@@ -4465,7 +4469,7 @@ class Scheduler(
+                                 # overlaps.
+                                 batch_result.copy_to_cpu(
+                                     return_logprob=batch.return_logprob,
+-                                    return_hidden_states=batch.return_hidden_states,
++                                    return_hidden_states=(batch.return_hidden_states and self.is_output_rank),
+                                 )
+                             else:
+                                 # Result D2H on copy_stream overlaps the next forward
+@@ -4475,7 +4479,7 @@ class Scheduler(
+                                 with self.copy_stream_ctx:
+                                     batch_result.copy_to_cpu(
+                                         return_logprob=batch.return_logprob,
+-                                        return_hidden_states=batch.return_hidden_states,
++                                        return_hidden_states=(batch.return_hidden_states and self.is_output_rank),
+                                     )
+                         else:
+                             batch_result.future_indices = future_indices
+@@ -4586,6 +4590,7 @@ class Scheduler(
+                     self.update_cache_from_scheduler(batch, batch_result)
+                     # Only the last PP rank owns real results requiring D2H; other ranks
+                     # consume device tensors rebuilt from the output ring.
++                    self._prepare_hidden_state_copy(batch, batch_result)
+                     batch_result.copy_done = self.device_module.Event()
+                     if (
+                         batch_result.has_sampled_token_ids
+@@ -4593,7 +4598,14 @@ class Scheduler(
+                     ):
+                         batch_result.copy_to_cpu(
+                             return_logprob=batch.return_logprob,
+-                            return_hidden_states=batch.return_hidden_states,
++                            # Hidden states are replicated across attention TP
++                            # ranks. Only the scheduler rank with an output
++                            # socket may materialize them on the host; the
++                            # other ranks never send an output and would
++                            # otherwise perform redundant D2H copies.
++                            return_hidden_states=(
++                                batch.return_hidden_states and self.is_output_rank
++                            ),
+                         )
+             else:
+                 kwargs = (
+@@ -4614,7 +4626,7 @@ class Scheduler(
+                 self.update_cache_from_scheduler(batch, batch_result)
+                 self._copy_auxiliary_output_to_cpu(batch, batch_result)
+ 
+-            # These 2 values are needed for processing the output, but the values can be
++            # These values are needed for processing the output, but the values can be
+             # modified by overlap schedule. So we have to copy them here so that
+             # we can use the correct values in output processing.
+             if batch.return_logprob or batch.return_hidden_states:
+@@ -4622,8 +4634,13 @@ class Scheduler(
+                     req.extend_range.length if req.extend_range is not None else 0
+                     for req in batch.reqs
+                 ]
++                batch_result.extend_prefix_len_per_req = [
++                    req.extend_range.start if req.extend_range is not None else 0
++                    for req in batch.reqs
++                ]
+             else:
+                 batch_result.extend_input_len_per_req = None
++                batch_result.extend_prefix_len_per_req = None
+ 
+             if batch.return_logprob:
+                 batch_result.extend_logprob_start_len_per_req = (
+@@ -4714,6 +4731,26 @@ class Scheduler(
+             batch, batch_result, chunked_req=self.chunked_req
+         )
+ 
++    def _prepare_hidden_state_copy(self, batch, result):
++        if (not self.is_output_rank or not batch.return_hidden_states
++                or not batch.forward_mode.is_extend()
++                or not batch.spec_algorithm.is_none()
++                or get_parallel().pp_size != 1
++                or not batch.return_hidden_states_mode.is_full()):
++            return
++        ranges, offset = [], 0
++        for req in batch.reqs:
++            extent = req.extend_range
++            length = extent.length if extent is not None else 0
++            prefix = extent.start if extent is not None else 0
++            local_start = max(req.hidden_states_start_len - prefix, 0)
++            if req.return_hidden_states and local_start < length:
++                ranges.append((offset + local_start, offset + length))
++            else:
++                ranges.append((offset, offset))
++            offset += length
++        result.hidden_state_copy_ranges = ranges
++
+     def _copy_auxiliary_output_to_cpu(
+         self,
+         batch: ScheduleBatch,
+@@ -4734,10 +4771,11 @@ class Scheduler(
+                 "generation result has an uncopied auxiliary output after its "
+                 "device-to-host copy was scheduled"
+             )
++        self._prepare_hidden_state_copy(batch, result)
+         result.copy_done = self.device_module.Event()
+         result.copy_to_cpu(
+             return_logprob=batch.return_logprob,
+-            return_hidden_states=batch.return_hidden_states,
++            return_hidden_states=(batch.return_hidden_states and self.is_output_rank),
+         )
+ 
+     def launch_batch_sample_if_needed(
+@@ -4764,7 +4802,7 @@ class Scheduler(
+         with self.copy_stream_ctx:
+             batch_result.copy_to_cpu(
+                 return_logprob=cur_batch.return_logprob,
+-                return_hidden_states=cur_batch.return_hidden_states,
++                return_hidden_states=(cur_batch.return_hidden_states and self.is_output_rank),
+             )
+ 
+         # Release the closure and large GPU tensors that are no longer needed.
+diff --git a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
+index 57ab9fc79f..c5ce0e6750 100644
+--- a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
++++ b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
+@@ -42,6 +42,7 @@ from sglang.srt.runtime_context import (
+     get_exec,
+     get_memory,
+     get_observability,
++    get_parallel,
+     mamba_track_grid,
+     max_speculative_num_draft_tokens,
+ )
+@@ -328,9 +329,11 @@ class SchedulerBatchResultProcessor:
+                         hidden_state_offset=hidden_state_offset,
+                         capture_hidden_mode=prefill_hidden_capture_mode,
+                         extend_input_len=extend_input_len_per_req[i],
+-                        store=(
+-                            should_commit_output and sampling_mask_finish_reason is None
+-                        ),
++                        prefix_len=(result.extend_prefix_len_per_req or [0] * len(batch.reqs))[i],
++                        copied_rows=(result.hidden_states_copy_len_per_req[i]
++                                     if result.hidden_states_copy_len_per_req is not None else None),
++                        store=(not req.finished() and not req.is_retracted
++                               and sampling_mask_finish_reason is None),
+                     )
+ 
+                 if (
+@@ -628,66 +631,56 @@ class SchedulerBatchResultProcessor:
+                 )
+ 
+     def _append_prefill_hidden_states(
+-        self,
+-        *,
+-        req: Req,
+-        logits_output: LogitsProcessorOutput,
+-        hidden_state_offset: int,
+-        capture_hidden_mode: CaptureHiddenMode,
+-        extend_input_len: int,
+-        store: bool = True,
+-    ) -> int:
+-        if capture_hidden_mode.is_full():
+-            start = hidden_state_offset
+-            hidden_state_offset += extend_input_len
+-            if not store or not req.return_hidden_states:
+-                return hidden_state_offset
+-
+-            req_hidden_states = logits_output.hidden_states[start:hidden_state_offset]
+-            if req.return_hidden_states is True:
+-                req.hidden_states.append(req_hidden_states.cpu().clone().tolist())
+-            elif req.return_hidden_states == "last":
+-                req.hidden_states.append(req_hidden_states[-1].cpu().tolist())
+-        elif capture_hidden_mode.is_last():
+-            index = hidden_state_offset
+-            hidden_state_offset += 1
+-            if store and req.return_hidden_states:
+-                req.hidden_states.append(
+-                    logits_output.hidden_states[index].cpu().tolist()
+-                )
++        self, *, req, logits_output, hidden_state_offset,
++        capture_hidden_mode, extend_input_len, store=True,
++        prefix_len=0, copied_rows=None,
++    ):
++        rows = (copied_rows if copied_rows is not None else extend_input_len) if capture_hidden_mode.is_full() else 1
++        start, hidden_state_offset = hidden_state_offset, hidden_state_offset + rows
++        parallel = get_parallel()
++        store = store and parallel.pp_rank == 0 and parallel.attn_tp_rank == 0 and parallel.attn_cp_rank == 0
++        if not store or not req.return_hidden_states or rows == 0:
++            return hidden_state_offset
++        values = logits_output.hidden_states[start:hidden_state_offset]
++        if capture_hidden_mode.is_full() and copied_rows is None:
++            values = values[max(req.hidden_states_start_len - prefix_len, 0):]
++        if values.shape[0] == 0:
++            return hidden_state_offset
++        if req.return_hidden_states == "last":
++            values = values[-1]
++        values = values.cpu().clone()
++        value = values.tolist() if req.hidden_states_format == "list" else values
++        if req.return_hidden_states == "last":
++            req.hidden_states[:] = [value]
++        elif req.hidden_states_format == "list" and req.hidden_states:
++            # Native list output keeps all prefill rows in its first chunk;
++            # later entries represent decode tokens for finished_len slicing.
++            req.hidden_states[0].extend(value)
+         else:
+-            raise ValueError(
+-                f"Unexpected hidden states capture mode: {capture_hidden_mode}"
+-            )
++            req.hidden_states.append(value)
+         return hidden_state_offset
+ 
+     @staticmethod
+-    def _append_decode_hidden_states(
+-        *,
+-        req: Req,
+-        hidden_states: torch.Tensor,
+-        start: int,
+-        accept_len: int,
+-    ) -> None:
++    def _append_decode_hidden_states(*, req, hidden_states, start, accept_len):
+         if accept_len <= 0:
+             return
+-
++        parallel = get_parallel()
++        if parallel.pp_rank != 0 or parallel.attn_tp_rank != 0 or parallel.attn_cp_rank != 0:
++            return
+         if req.return_hidden_states == "last":
+-            valid_accept_len = accept_len
++            valid = accept_len
+             if req.finished_len is not None:
+                 step_start = len(req.output_ids) - accept_len
+-                valid_accept_len = max(
+-                    0,
+-                    min(accept_len, req.finished_len - step_start),
+-                )
+-            if valid_accept_len > 0:
+-                req.hidden_states[:] = [
+-                    hidden_states[start + valid_accept_len - 1].cpu().tolist()
+-                ]
++                valid = max(0, min(accept_len, req.finished_len - step_start))
++            if valid > 0:
++                value = hidden_states[start + valid - 1].cpu().clone()
++                req.hidden_states[:] = [value.tolist() if req.hidden_states_format == "list" else value]
+         else:
+-            req.hidden_states.extend(
+-                hidden_states[start : start + accept_len].cpu().tolist()
+-            )
++            values = hidden_states[start:start + accept_len].cpu().clone()
++            if req.hidden_states_format == "list":
++                req.hidden_states.extend(values.tolist())
++            else:
++                req.hidden_states.append(values)
+ 
+     @staticmethod
+     def _get_prefill_hidden_capture_mode(batch: ScheduleBatch) -> CaptureHiddenMode:
+diff --git a/python/sglang/srt/managers/scheduler_components/output_streamer.py b/python/sglang/srt/managers/scheduler_components/output_streamer.py
+index bcd558ac79..240a84e8c0 100644
+--- a/python/sglang/srt/managers/scheduler_components/output_streamer.py
++++ b/python/sglang/srt/managers/scheduler_components/output_streamer.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import logging
++import base64
+ from dataclasses import dataclass, field
+ from typing import (
+     TYPE_CHECKING,
+@@ -20,6 +21,7 @@ from sglang.srt.beam_search.output import (
+ )
+ from sglang.srt.disaggregation.utils import DisaggregationMode
+ from sglang.srt.environ import envs
++from sglang.srt.distributed.device_communicators.mooncake_state_store import get_mooncake_state_store
+ from sglang.srt.managers.io_struct import (
+     BatchEmbeddingOutput,
+     BatchTokenIDOutput,
+@@ -47,6 +49,28 @@ logger = logging.getLogger(__name__)
+ DEFAULT_FORCE_STREAM_INTERVAL = envs.SGLANG_FORCE_STREAM_INTERVAL.get()
+ 
+ 
++def _serialize_compact_hidden_states(req):
++    """Return a typed IPC payload only when all prefill/decode chunks are ready."""
++    if not req.finished():
++        return None
++    chunks = [value.reshape(-1, value.shape[-1]) for value in req.hidden_states
++              if isinstance(value, torch.Tensor) and value.numel()]
++    if not chunks:
++        return None
++    tensor = torch.cat(chunks, dim=0).contiguous()
++    if req.return_hidden_states != "last" and req.finished_len is not None:
++        # The final accepted generated token has no subsequent forward pass.
++        expected = max(0, len(req.origin_input_ids) + max(req.finished_len - 1, 0) - req.hidden_states_start_len)
++        tensor = tensor[:expected].contiguous()
++    if req.hidden_states_format == "mooncake":
++        if tensor.numel() == 0:
++            return None
++        ref = get_mooncake_state_store().publish(tensor)
++        return {"mooncake_ref": ref, "dtype": ref["dtype"], "shape": ref["shape"]}
++    return {"data": base64.b64encode(tensor.view(torch.uint8).numpy().tobytes()).decode("ascii"),
++            "dtype": str(tensor.dtype).removeprefix("torch."), "shape": list(tensor.shape)}
++
++
+ @dataclass(kw_only=True, slots=True)
+ class SchedulerOutputStreamer:
+     has_additional_customized_info: ClassVar[bool] = False
+@@ -647,7 +671,9 @@ class _GenerationStreamAccumulator:
+ 
+         if self.return_hidden_states:
+             if req.return_hidden_states:
+-                if req.return_hidden_states == "last":
++                if req.hidden_states_format != "list":
++                    self.output_hidden_states.append(_serialize_compact_hidden_states(req))
++                elif req.return_hidden_states == "last":
+                     # Collection keeps this list bounded to the final valid
+                     # accepted token, including speculative verify overshoot.
+                     self.output_hidden_states.append(
+diff --git a/python/sglang/srt/managers/tokenizer_control_mixin.py b/python/sglang/srt/managers/tokenizer_control_mixin.py
+index adf48712ed..5ad3d48b83 100644
+--- a/python/sglang/srt/managers/tokenizer_control_mixin.py
++++ b/python/sglang/srt/managers/tokenizer_control_mixin.py
+@@ -331,12 +331,14 @@ class TokenizerControlMixin:
+         self: TokenizerManager, timeout_s: Optional[float] = None
+     ) -> FlushCacheReqOutput:
+         self.auto_create_handle_loop()
+-        result = (
+-            await self.flush_cache_communicator(FlushCacheReqInput(timeout_s=timeout_s))
+-        )[0]
+-        if result.success and self.mm_processor is not None:
++        results = await self.flush_cache_communicator(
++            FlushCacheReqInput(timeout_s=timeout_s)
++        )
++        # All DP schedulers must finish before an offload/update can proceed.
++        success, message = FanOutCommunicator.merge_results(results)
++        if success and self.mm_processor is not None:
+             self.mm_processor.clear_preprocess_cache()
+-        return result
++        return FlushCacheReqOutput(success=success, message=message)
+ 
+     async def clear_hicache_storage(self: TokenizerManager) -> ClearHiCacheReqOutput:
+         """Clear the hierarchical cache storage."""
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+index 4c702e8331..071302e5d2 100644
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -1379,6 +1379,25 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                     "`--return-hidden-states-mode full`, or the legacy "
+                     "`--enable-return-hidden-states` flag."
+                 )
++            if obj.return_hidden_states:
++                if obj.hidden_states_format != "list" and self.server_args.pp_size != 1:
++                    raise ValueError("Compact hidden states currently require SGLang pipeline parallel size 1")
++                if obj.hidden_states_format not in ("list", "base64", "mooncake"):
++                    raise ValueError(
++                        "hidden_states_format must be one of: list, base64, mooncake"
++                    )
++                if (
++                    type(obj.hidden_states_start_len) is not int
++                    or obj.hidden_states_start_len < 0
++                    or (
++                        obj.session_params is None
++                        and obj.hidden_states_start_len > len(input_ids)
++                    )
++                ):
++                    raise ValueError(
++                        "hidden_states_start_len must be a non-negative integer "
++                        "within the effective prompt"
++                    )
+             if (
+                 obj.custom_logit_processor
+                 and not get_exec().features.enable_custom_logit_processor
+@@ -1536,6 +1555,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                 custom_logit_processor=obj.custom_logit_processor,
+                 require_reasoning=obj.require_reasoning,
+                 return_hidden_states=obj.return_hidden_states,
++                hidden_states_format=obj.hidden_states_format,
++                hidden_states_start_len=obj.hidden_states_start_len,
+                 return_routed_experts=obj.return_routed_experts,
+                 routed_experts_start_len=obj.routed_experts_start_len,
+                 return_indexer_topk=obj.return_indexer_topk,
+@@ -2478,7 +2499,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+ 
+             if getattr(recv_obj, "output_hidden_states", None):
+                 hidden_states = recv_obj.output_hidden_states[i]
+-                if hidden_states is not None:
++                if isinstance(hidden_states, dict):
++                    # Compact base64/Mooncake payloads are assembled by the scheduler
++                    # before the typed IPC boundary; no tensor is pickled here.
++                    meta_info["hidden_states"] = hidden_states
++                elif hidden_states is not None:
+                     meta_info["hidden_states"] = hidden_states
+             if getattr(recv_obj, "routed_experts", None):
+                 val = recv_obj.routed_experts[i]
+diff --git a/python/sglang/srt/managers/utils.py b/python/sglang/srt/managers/utils.py
+index 3125c275ab..b2e740310d 100644
+--- a/python/sglang/srt/managers/utils.py
++++ b/python/sglang/srt/managers/utils.py
+@@ -69,7 +69,10 @@ class GenerationBatchResult:
+ 
+     # For output processing
+     extend_input_len_per_req: Optional[List[int]] = None
++    extend_prefix_len_per_req: Optional[List[int]] = None
+     extend_logprob_start_len_per_req: Optional[List[int]] = None
++    hidden_state_copy_ranges: Optional[List[tuple[int, int]]] = None
++    hidden_states_copy_len_per_req: Optional[List[int]] = None
+ 
+     # For overlap scheduling
+     copy_done: Optional[torch.cuda.Event] = None
+@@ -191,8 +194,26 @@ class GenerationBatchResult:
+                     for v in self.logits_output.next_token_top_p_log_probs
+                 ]
+         if return_hidden_states and self.logits_output.hidden_states is not None:
++            hidden_states = self.logits_output.hidden_states
++            if self.hidden_state_copy_ranges is not None:
++                hidden_state_slices = [
++                    hidden_states[start:end]
++                    for start, end in self.hidden_state_copy_ranges
++                ]
++                self.hidden_states_copy_len_per_req = [
++                    item.shape[0] for item in hidden_state_slices
++                ]
++                nonempty_slices = [
++                    item for item in hidden_state_slices if item.shape[0] > 0
++                ]
++                if len(nonempty_slices) == 1:
++                    hidden_states = nonempty_slices[0]
++                elif nonempty_slices:
++                    hidden_states = torch.cat(nonempty_slices, dim=0)
++                else:
++                    hidden_states = hidden_states[:0]
+             self.logits_output.hidden_states = _async_d2h(
+-                self.logits_output.hidden_states
++                hidden_states
+             )
+         self.next_token_ids = _async_d2h(self.next_token_ids)
+ 
+diff --git a/test/registered/unit/test_mopd_dp_flush.py b/test/registered/unit/test_mopd_dp_flush.py
+new file mode 100644
+index 0000000000..c0d3cf5ae4
+--- /dev/null
++++ b/test/registered/unit/test_mopd_dp_flush.py
+@@ -0,0 +1,38 @@
++"""A busy sibling scheduler must prevent a successful flush acknowledgement."""
++
++import asyncio
++from types import SimpleNamespace
++from unittest.mock import Mock
++
++import pytest
++from test_mopd_hidden_states import SG, load_function
++
++
++@pytest.mark.parametrize("busy_rank", [None, 0, 1, 3])
++def test_flush_requires_all_dp_schedulers_to_succeed(busy_rank):
++    results = [
++        SimpleNamespace(success=i != busy_rank, message=f"rank-{i}") for i in range(4)
++    ]
++    merge = load_function(SG / "managers/communicator.py", "merge_results", {})
++    namespace = {
++        "FanOutCommunicator": SimpleNamespace(merge_results=merge),
++        "FlushCacheReqInput": SimpleNamespace,
++        "FlushCacheReqOutput": SimpleNamespace,
++    }
++    flush = load_function(
++        SG / "managers/tokenizer_control_mixin.py", "flush_cache", namespace
++    )
++
++    async def communicate(request):
++        assert request.timeout_s == 3
++        return results
++
++    manager = SimpleNamespace(
++        auto_create_handle_loop=Mock(),
++        flush_cache_communicator=communicate,
++        mm_processor=Mock(),
++    )
++    output = asyncio.run(flush(manager, timeout_s=3))
++    assert output.success is (busy_rank is None)
++    assert manager.mm_processor.clear_preprocess_cache.call_count == int(busy_rank is None)
++    assert all(f"rank-{i}" in output.message for i in range(4))
+diff --git a/test/registered/unit/test_mopd_freeze_gc.py b/test/registered/unit/test_mopd_freeze_gc.py
+new file mode 100644
+index 0000000000..709709f86a
+--- /dev/null
++++ b/test/registered/unit/test_mopd_freeze_gc.py
+@@ -0,0 +1,55 @@
++"""Exercise the real GC-freeze helper against a delayed HTTP listener."""
++import ast,logging,os,socket,threading,time,types,unittest
++from http.server import HTTPServer,BaseHTTPRequestHandler
++from pathlib import Path
++import requests
++from unittest.mock import patch
++
++source = Path(__file__).resolve().parents[3] / 'python/sglang/srt/entrypoints/http_server.py'
++module=ast.parse(source.read_text())
++function=next(n for n in module.body if isinstance(n,ast.FunctionDef) and n.name=='_freeze_gc_after_server_warmup')
++namespace=dict(ServerArgs=object,requests=requests,time=time,logger=logging.getLogger('gc-freeze-test'),
++ get_serving=lambda:types.SimpleNamespace(admin_api_key=None,api_key=None),ssl_verify_of=lambda args:True)
++exec(compile(ast.Module(body=[function],type_ignores=[]),str(source),'exec'),namespace)
++freeze=namespace['_freeze_gc_after_server_warmup']
++
++class Handler(BaseHTTPRequestHandler):
++ status_code=200;calls=0
++ def do_POST(self):
++  type(self).calls+=1
++  self.send_response(type(self).status_code);self.end_headers()
++ def log_message(self,*args):pass
++
++class FreezeTests(unittest.TestCase):
++ def setUp(self):
++  env=patch.dict(os.environ, NO_PROXY='127.0.0.1,localhost', no_proxy='127.0.0.1,localhost')
++  env.start();self.addCleanup(env.stop)
++ def check_server(self,delay,status):
++  Handler.status_code=status;Handler.calls=0
++  server=HTTPServer(('127.0.0.1',0),Handler,bind_and_activate=False)
++  server.server_bind()
++  def serve():
++   time.sleep(delay);server.server_activate();server.serve_forever(poll_interval=.01)
++  thread=threading.Thread(target=serve,daemon=True);thread.start()
++  args=types.SimpleNamespace(url=lambda:f'http://127.0.0.1:{server.server_address[1]}')
++  try:
++   start=time.monotonic();freeze(args);elapsed=time.monotonic()-start
++   self.assertEqual(Handler.calls,1)
++   self.assertGreaterEqual(elapsed,delay)
++   self.assertLess(elapsed,2)
++  finally:server.shutdown();server.server_close();thread.join()
++ def test_delayed_listener(self):self.check_server(.25,200)
++ def test_http_error_is_not_retried(self):
++  with self.assertLogs('gc-freeze-test',level='WARNING') as logs:self.check_server(0,403)
++  self.assertEqual(len(logs.output),1)
++ def test_unavailable_listener_has_deadline(self):
++  with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
++  args=types.SimpleNamespace(url=lambda:f'http://127.0.0.1:{port}')
++  start=time.monotonic()
++  with self.assertLogs('gc-freeze-test',level='WARNING') as logs:freeze(args)
++  self.assertGreaterEqual(time.monotonic()-start,9.9)
++  self.assertLess(time.monotonic()-start,11)
++  self.assertEqual(len(logs.output),1)
++
++if __name__=='__main__':
++    unittest.main(verbosity=2)
+diff --git a/test/registered/unit/test_mopd_hidden_states.py b/test/registered/unit/test_mopd_hidden_states.py
+new file mode 100644
+index 0000000000..9e03da1226
+--- /dev/null
++++ b/test/registered/unit/test_mopd_hidden_states.py
+@@ -0,0 +1,299 @@
++"""CPU contract tests for production SGLang helpers, without loading CUDA kernels."""
++
++import ast
++import base64
++import typing
++from pathlib import Path
++from types import SimpleNamespace as NS
++from unittest.mock import Mock
++
++import pytest
++import torch
++
++SG = Path(__file__).resolve().parents[3] / "python/sglang/srt"
++
++
++def load_function(path, name, namespace):
++    tree = ast.parse(path.read_text())
++    node = next(
++        n
++        for n in ast.walk(tree)
++        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name
++    )
++    node.decorator_list = []
++    module = ast.Module(
++        body=[
++            ast.ImportFrom(
++                module="__future__", names=[ast.alias(name="annotations")], level=0
++            ),
++            node,
++        ],
++        type_ignores=[],
++    )
++    exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)
++    return namespace[name]
++
++
++PARALLEL = NS(pp_rank=0, attn_tp_rank=0, attn_cp_rank=0, pp_size=1)
++FULL = NS(is_full=lambda: True)
++LAST = NS(is_full=lambda: False)
++
++
++def load(name, file, **extra):
++    return load_function(
++        SG / file, name, {"torch": torch, "get_parallel": lambda: PARALLEL, **extra}
++    )
++
++
++def req(*, start=0, prefix=0, end=8, format="base64", returned=True, finished=False):
++    return NS(
++        hidden_states=[],
++        hidden_states_start_len=start,
++        hidden_states_format=format,
++        return_hidden_states=returned,
++        extend_range=NS(start=prefix, length=end - prefix),
++        origin_input_ids=list(range(end)),
++        output_ids=[],
++        finished_len=0 if finished else None,
++        finished=lambda: finished,
++    )
++
++
++def append_prefill(request, values, *, prefix=0, copied_rows=None, mode=FULL, offset=0):
++    fn = load(
++        "_append_prefill_hidden_states",
++        "managers/scheduler_components/batch_result_processor.py",
++    )
++    return fn(
++        None,
++        req=request,
++        logits_output=NS(hidden_states=values),
++        hidden_state_offset=offset,
++        capture_hidden_mode=mode,
++        extend_input_len=len(values),
++        prefix_len=prefix,
++        copied_rows=copied_rows,
++    )
++
++
++def serialize(request, store=None):
++    return load(
++        "_serialize_compact_hidden_states",
++        "managers/scheduler_components/output_streamer.py",
++        base64=base64,
++        get_mooncake_state_store=lambda: store,
++    )(request)
++
++
++def test_gpu_copy_ranges_exclude_unrequested_and_cached_prompt_rows():
++    prepare = load("_prepare_hidden_state_copy", "managers/scheduler.py")
++    requests = [
++        req(start=5, prefix=3, end=8),
++        req(end=4, returned=False),
++        req(start=10, end=2),
++    ]
++    batch = NS(
++        return_hidden_states=True,
++        forward_mode=NS(is_extend=lambda: True),
++        spec_algorithm=NS(is_none=lambda: True),
++        return_hidden_states_mode=FULL,
++        reqs=requests,
++    )
++    result = NS(hidden_state_copy_ranges=None)
++    prepare(NS(is_output_rank=True), batch, result)
++    assert result.hidden_state_copy_ranges == [(2, 5), (5, 5), (9, 9)]
++    result.hidden_state_copy_ranges = None
++    prepare(NS(is_output_rank=False), batch, result)
++    assert result.hidden_state_copy_ranges is None
++
++
++def test_chunked_prefill_with_prefix_cache_aligns_teacher_responses():
++    request = req(start=5, end=9)
++    values = torch.arange(18, dtype=torch.float32).reshape(9, 2)
++    # Prompt cache supplies rows 0:3; successive prefills supply 3:7 and 7:9.
++    append_prefill(request, values[3:7], prefix=3)
++    append_prefill(request, values[7:9], prefix=7)
++    assert serialize(request) is None
++    request.finished = lambda: True
++    request.finished_len = 0
++    payload = serialize(request)
++    assert payload["shape"] == [4, 2]
++    decoded = torch.frombuffer(
++        bytearray(base64.b64decode(payload["data"])), dtype=torch.float32
++    ).reshape(payload["shape"])[:3]
++    torch.testing.assert_close(decoded, values[5:8])
++
++
++def test_trimmed_copy_preserves_per_request_offsets_without_trimming_twice():
++    request = req(start=5, end=9)
++    values = torch.arange(14, dtype=torch.float32).reshape(7, 2)
++    skipped = req(returned=False)
++    assert append_prefill(skipped, values, copied_rows=0) == 0
++    offset = append_prefill(request, values, copied_rows=3)
++    second = req(start=20, end=30)
++    assert append_prefill(second, values, copied_rows=4, offset=offset) == 7
++    torch.testing.assert_close(request.hidden_states[0], values[:3])
++    torch.testing.assert_close(second.hidden_states[0], values[3:])
++
++
++@pytest.mark.parametrize("format", ["list", "base64"])
++def test_last_mode_uses_last_accepted_decode_token(format):
++    request = req(format=format, returned="last")
++    values = torch.arange(12, dtype=torch.float32).reshape(6, 2)
++    append_prefill(request, values[:1], mode=LAST)
++    request.output_ids = [1, 2, 3, 4]
++    request.finished_len = 3
++    fn = load(
++        "_append_decode_hidden_states",
++        "managers/scheduler_components/batch_result_processor.py",
++    )
++    fn(req=request, hidden_states=values, start=2, accept_len=3)
++    torch.testing.assert_close(
++        torch.tensor(request.hidden_states[0])
++        if format == "list"
++        else request.hidden_states[0],
++        values[3],
++    )
++
++
++def test_non_output_rank_does_not_accumulate_hidden_states(monkeypatch):
++    monkeypatch.setattr(PARALLEL, "attn_tp_rank", 1)
++    request = req()
++    assert append_prefill(request, torch.ones(8, 3)) == 8
++    assert request.hidden_states == []
++
++
++@pytest.mark.parametrize("format", ["base64", "mooncake"])
++def test_finished_payload_trims_extra_overlap_decode_rows(format):
++    request = req(start=2, end=5, format=format, finished=True)
++    request.finished_len = 3
++    values = torch.arange(24, dtype=torch.float32).reshape(8, 3)
++    request.hidden_states = [values[:3], values[3:]]
++    store = Mock()
++    store.publish.return_value = {"dtype": "float32", "shape": [5, 3], "key": "test"}
++    result = serialize(request, store)
++    assert result["shape"] == [5, 3]
++    if format == "mooncake":
++        torch.testing.assert_close(store.publish.call_args.args[0], values[:5])
++    else:
++        tensor = torch.frombuffer(
++            bytearray(base64.b64decode(result["data"])), dtype=torch.float32
++        ).reshape(5, 3)
++        torch.testing.assert_close(tensor, values[:5])
++
++
++def test_mooncake_publishes_only_finished_requests():
++    request = req(format="mooncake")
++    request.hidden_states = [torch.ones(4, 3)]
++    store = Mock()
++    assert serialize(request, store) is None
++    store.publish.assert_not_called()
++
++
++def test_output_hidden_state_ipc_type_roundtrip():
++    msgspec = pytest.importorskip("msgspec")
++    tree = ast.parse((SG / "managers/io_struct.py").read_text())
++    aliases = [
++        n
++        for n in tree.body
++        if isinstance(n, ast.Assign)
++        and any(
++            isinstance(t, ast.Name)
++            and t.id in ("HiddenStateChunk", "OutputHiddenStates")
++            for t in n.targets
++        )
++    ]
++    ns = vars(typing).copy()
++    exec(
++        compile(ast.Module(body=aliases, type_ignores=[]), "<ipc aliases>", "exec"), ns
++    )
++    decoder = msgspec.msgpack.Decoder(ns["OutputHiddenStates"])
++    payload = [
++        {"data": "AA==", "dtype": "float32", "shape": [1, 1]},
++        {
++            "mooncake_ref": {"key": "abc", "shape": [2, 3], "dtype": "bfloat16"},
++            "shape": [2, 3],
++            "dtype": "bfloat16",
++        },
++        [[[1.0, 2.0], [3.0, 4.0]]],
++        [1.0, 2.0],
++        None,
++    ]
++    assert decoder.decode(msgspec.msgpack.encode(payload)) == payload
++
++
++def test_copy_to_cpu_trims_before_transfer_and_keeps_request_lengths():
++    values = torch.arange(24, dtype=torch.float32).reshape(8, 3)
++    transfers = []
++
++    def transfer(tensor):
++        transfers.append(tensor.clone())
++        return tensor.clone()
++
++    copy = load("copy_to_cpu", "managers/utils.py", _async_d2h=transfer)
++    result = NS(
++        logits_output=NS(hidden_states=values, sampling_mask_output=None),
++        hidden_state_copy_ranges=[(1, 3), (3, 3), (6, 8)],
++        next_token_ids=torch.tensor([1, 2, 3]),
++        accept_lens=None,
++        block_accept_lens=None,
++        cap_lens=None,
++        routed_experts_output=None,
++        indexer_topk_output=None,
++        expert_distribution_metrics=None,
++        copy_auxiliary_output_to_cpu=Mock(),
++        copy_done=Mock(),
++    )
++    copy(result, return_logprob=False)
++    assert result.hidden_states_copy_len_per_req == [2, 0, 2]
++    torch.testing.assert_close(transfers[0], torch.cat([values[1:3], values[6:8]]))
++    result.copy_done.record.assert_called_once()
++
++
++@pytest.mark.parametrize("format", ["list", "base64"])
++def test_last_prefill_keeps_only_latest_chunk(format):
++    request = req(format=format, returned="last")
++    append_prefill(request, torch.ones(1, 3), mode=LAST)
++    append_prefill(request, torch.full((1, 3), 2.0), mode=LAST)
++    assert len(request.hidden_states) == 1
++    torch.testing.assert_close(
++        torch.as_tensor(request.hidden_states[0]), torch.full((3,), 2.0)
++    )
++
++
++def test_native_list_prefill_keeps_all_chunks_in_prompt_entry():
++    request = req(format="list")
++    append_prefill(request, torch.ones(2, 3))
++    append_prefill(request, torch.full((2, 3), 2.0), prefix=2)
++    assert len(request.hidden_states) == 1
++    assert request.hidden_states[0] == [[1.0] * 3] * 2 + [[2.0] * 3] * 2
++
++
++@pytest.mark.parametrize("before_norm", [False, True])
++@pytest.mark.parametrize("auxiliary", [False, True])
++def test_capture_respects_post_norm_default_and_eagle_auxiliary_states(
++    before_norm, auxiliary
++):
++    fn = load(
++        "_get_hidden_states_to_store",
++        "layers/logits_processor.py",
++        pack_aux_hidden_states=lambda x: x,
++    )
++    post = torch.full((3, 2), 1.0)
++    pre = torch.full((3, 2), 2.0)
++    aux = torch.full((3, 2), 3.0) if auxiliary else None
++    mode = NS(need_capture=lambda: True, is_full=lambda: True)
++    output = fn(
++        None,
++        post,
++        pre,
++        aux,
++        post,
++        pre,
++        aux,
++        None,
++        NS(capture_hidden_mode=mode, return_hidden_states_before_norm=before_norm),
++    )
++    torch.testing.assert_close(
++        output, aux if auxiliary else (pre if before_norm else post)
++    )
+diff --git a/test/registered/unit/test_mopd_mooncake_store.py b/test/registered/unit/test_mopd_mooncake_store.py
+new file mode 100644
+index 0000000000..f1ab34fa2d
+--- /dev/null
++++ b/test/registered/unit/test_mopd_mooncake_store.py
+@@ -0,0 +1,122 @@
++"""CPU Store protocol checks; no live Mooncake server is needed."""
++
++import ctypes
++import importlib.util
++import json
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++_SOURCE = (
++    Path(__file__).resolve().parents[3]
++    / "python/sglang/srt/distributed/device_communicators/mooncake_state_store.py"
++)
++_spec = importlib.util.spec_from_file_location("hidden_state_store_under_test", _SOURCE)
++_module = importlib.util.module_from_spec(_spec)
++_spec.loader.exec_module(_module)
++MooncakeStateStore = _module.MooncakeStateStore
++
++
++class FakeMooncakeStore:
++    def __init__(self):
++        self.objects = {}
++        self.registered = set()
++
++    def setup(self, *_args):
++        return 0
++
++    def register_buffer(self, ptr, nbytes):
++        self.registered.add((ptr, nbytes))
++        return 0
++
++    def unregister_buffer(self, ptr):
++        matches = [entry for entry in self.registered if entry[0] == ptr]
++        assert len(matches) == 1
++        self.registered.remove(matches[0])
++        return 0
++
++    def put_from(self, key, ptr, nbytes, config):
++        assert config.with_hard_pin, (
++            "Teacher outputs must survive eviction pressure until explicit release"
++        )
++        assert (ptr, nbytes) in self.registered
++        self.objects[key] = ctypes.string_at(ptr, nbytes)
++        return 0
++
++    def get_into(self, key, ptr, nbytes):
++        assert (ptr, nbytes) in self.registered
++        payload = self.objects[key]
++        assert len(payload) == nbytes
++        ctypes.memmove(ptr, payload, nbytes)
++        return nbytes
++
++    def remove(self, key, force=False):
++        assert force, "Finished rollout must release without waiting for the read lease"
++        del self.objects[key]
++        return 0
++
++
++def make_store(monkeypatch):
++    monkeypatch.setenv("MOONCAKE_LOCAL_HOSTNAME", "127.0.0.1")
++    monkeypatch.setenv("MOONCAKE_TE_META_DATA_SERVER", "unused")
++    monkeypatch.setenv("MOONCAKE_MASTER", "unused")
++    backend = FakeMooncakeStore()
++    return MooncakeStateStore(
++        store=backend, replicate_config=SimpleNamespace(with_hard_pin=False)
++    ), backend
++
++
++def test_publish_consume_release_cpu_tensor(monkeypatch):
++    store, backend = make_store(monkeypatch)
++    source = torch.arange(48, dtype=torch.float32).reshape(6, 8)
++
++    ref = store.publish(source)
++    destination = store.consume(json.loads(json.dumps(ref)), device="cpu")
++
++    assert torch.equal(destination, source)
++    assert ref["shape"] == [6, 8]
++    assert ref["dtype"] == "float32"
++    assert ref["nbytes"] == source.numel() * source.element_size()
++    assert ref["hard_pinned"] is True
++    assert not backend.registered
++
++    store.release(ref)
++    assert not backend.objects
++
++
++def test_missing_hard_pin_support_fails_before_store_setup(monkeypatch):
++    monkeypatch.setenv("MOONCAKE_TE_META_DATA_SERVER", "unused")
++    monkeypatch.setenv("MOONCAKE_MASTER", "unused")
++    with pytest.raises(RuntimeError, match="with_hard_pin"):
++        MooncakeStateStore(
++            store=FakeMooncakeStore(), replicate_config=SimpleNamespace()
++        )
++
++
++def test_capacity_rejection_unregisters_source_and_preserves_prior_inputs(monkeypatch):
++    store, backend = make_store(monkeypatch)
++    source = torch.arange(8, dtype=torch.float32)
++    ref = store.publish(source)
++    monkeypatch.setattr(backend, "put_from", lambda *args: -200)
++    with pytest.raises(RuntimeError, match="put_from failed"):
++        store.publish(torch.ones_like(source))
++    assert not backend.registered
++    assert torch.equal(store.consume(ref, device="cpu"), source)
++    store.release(ref)
++    assert not backend.objects
++
++
++def test_failed_transfer_still_unregisters(monkeypatch):
++    store, backend = make_store(monkeypatch)
++    ref = store.publish(torch.ones(4))
++
++    def fail(*args):
++        raise RuntimeError("transfer failed")
++
++    monkeypatch.setattr(backend, "get_into", fail)
++    with pytest.raises(RuntimeError, match="transfer failed"):
++        store.consume(ref, device="cpu")
++    assert not backend.registered
++    store.release(ref)
